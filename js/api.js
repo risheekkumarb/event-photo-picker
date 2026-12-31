@@ -12,6 +12,74 @@ const thumbCache = new Map();
 const previewCache = new Map();
 const inFlightPreviews = new Map();
 
+// Persistent IndexedDB thumbnail cache so revisit/refresh/tab-switches are instant (0 ms)
+const IDB_NAME = 'epp_thumb_cache_v1';
+const IDB_STORE = 'thumbs';
+let idbPromise = null;
+
+function openThumbDb() {
+  if (idbPromise) return idbPromise;
+  idbPromise = new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') {
+      resolve(null);
+      return;
+    }
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch (_) {
+      resolve(null);
+    }
+  });
+  return idbPromise;
+}
+
+async function idbGetThumb(fileId) {
+  if (isDemoMode()) return null;
+  const db = await openThumbDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(fileId);
+      req.onsuccess = () => resolve(req.result ? req.result.dataUrl : null);
+      req.onerror = () => resolve(null);
+    } catch (_) {
+      resolve(null);
+    }
+  });
+}
+
+async function idbPutThumbs(entries) {
+  if (isDemoMode() || !entries.length) return;
+  const db = await openThumbDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    const now = Date.now();
+    entries.forEach(([id, dataUrl]) => {
+      store.put({ id, dataUrl, ts: now });
+    });
+  } catch (_) {}
+}
+
+async function idbClearThumbs() {
+  const db = await openThumbDb();
+  if (!db) return;
+  try {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).clear();
+  } catch (_) {}
+}
+
 export function getApiUrl() {
   const override = localStorage.getItem(STORAGE_API_URL_KEY);
   return (override != null ? override : APP_CONFIG.apiUrl || '').trim();
@@ -49,6 +117,7 @@ export function clearMediaCaches() {
   thumbCache.clear();
   previewCache.clear();
   inFlightPreviews.clear();
+  idbClearThumbs();
 }
 
 export function getCachedThumb(fileId) {
@@ -101,15 +170,17 @@ export async function apiCall(action, payload = {}, token = null) {
 }
 
 /**
- * Smart batched thumbnail queue: collects visible file IDs and fetches them
- * in small parallel-friendly batches of `thumbBatchSize` with at most 2 concurrent calls.
+ * Smart batched thumbnail queue:
+ * 1. Instant sync hit from in-memory Map
+ * 2. Instant (~2ms) hit from persistent IndexedDB cache across reloads/tab switches
+ * 3. Parallel batches (3 concurrent x 8 thumbs) from Apps Script CacheService fast-path
  */
 export class ThumbnailLoader {
   constructor(getToken) {
     this.getToken = getToken;
     this.pending = new Map(); // fileId -> Set<callback>
     this.activeRequests = 0;
-    this.maxConcurrent = 2;
+    this.maxConcurrent = 3;
     this.flushTimer = null;
     this.destroyed = false;
   }
@@ -121,11 +192,20 @@ export class ThumbnailLoader {
       onLoaded(cached);
       return;
     }
-    if (!this.pending.has(fileId)) {
-      this.pending.set(fileId, new Set());
-    }
-    this.pending.get(fileId).add(onLoaded);
-    this.scheduleFlush();
+
+    idbGetThumb(fileId).then((diskThumb) => {
+      if (this.destroyed) return;
+      if (diskThumb) {
+        thumbCache.set(fileId, diskThumb);
+        onLoaded(diskThumb);
+        return;
+      }
+      if (!this.pending.has(fileId)) {
+        this.pending.set(fileId, new Set());
+      }
+      this.pending.get(fileId).add(onLoaded);
+      this.scheduleFlush();
+    });
   }
 
   cancel(fileId, onLoaded) {
@@ -140,13 +220,13 @@ export class ThumbnailLoader {
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       this.pump();
-    }, 60);
+    }, 15);
   }
 
   pump() {
     if (this.destroyed) return;
     while (this.activeRequests < this.maxConcurrent && this.pending.size > 0) {
-      const batchSize = APP_CONFIG.thumbBatchSize || 12;
+      const batchSize = APP_CONFIG.thumbBatchSize || 8;
       const batchIds = [];
       const batchCallbacks = new Map();
 
@@ -167,15 +247,23 @@ export class ThumbnailLoader {
     try {
       const token = this.getToken();
       if (!token) return;
-      const res = await apiCall('thumbnails', { fileIds: ids, size: 420 }, token);
+      const size = APP_CONFIG.thumbSize || 320;
+      const res = await apiCall('thumbnails', { fileIds: ids, size }, token);
       if (this.destroyed) return;
       const map = res.thumbnails || {};
+      const toPersist = [];
       ids.forEach((id) => {
         const dataUrl = map[id] || null;
-        if (dataUrl) thumbCache.set(id, dataUrl);
+        if (dataUrl) {
+          thumbCache.set(id, dataUrl);
+          toPersist.push([id, dataUrl]);
+        }
         const cbs = callbackMap.get(id);
         if (cbs) cbs.forEach((fn) => fn(dataUrl));
       });
+      if (toPersist.length) {
+        idbPutThumbs(toPersist);
+      }
     } catch (_) {
       if (!this.destroyed) {
         ids.forEach((id) => {

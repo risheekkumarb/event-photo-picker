@@ -469,7 +469,7 @@ function driveListChildren_(folderId, fields, extraQuery) {
   let pageToken = '';
   const q = "'" + folderId.replace(/'/g, "\\'") + "' in parents and trashed = false" +
     (extraQuery ? ' and ' + extraQuery : '');
-  const f = fields || 'nextPageToken,files(id,name,mimeType,size,modifiedTime,imageMediaMetadata(width,height,time),videoMediaMetadata(width,height,durationMillis),appProperties)';
+  const f = fields || 'nextPageToken,files(id,name,mimeType,size,modifiedTime,thumbnailLink,imageMediaMetadata(width,height,time),videoMediaMetadata(width,height,durationMillis),appProperties)';
 
   do {
     let url = DRIVE_API + '/files?pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true' +
@@ -615,6 +615,45 @@ function countMediaInFolder_(folderId) {
 // SELECTOR HANDLERS
 // ============================================================================
 
+function thumbCacheKey_(eventId, fileId) {
+  return 'th:' + eventId + ':' + fileId;
+}
+
+function cacheThumbLinks_(eventId, entries) {
+  try {
+    const cache = CacheService.getScriptCache();
+    const keys = Object.keys(entries);
+    for (let i = 0; i < keys.length; i += 200) {
+      const slice = {};
+      const end = Math.min(i + 200, keys.length);
+      for (let j = i; j < end; j++) {
+        slice[thumbCacheKey_(eventId, keys[j])] = entries[keys[j]];
+      }
+      cache.putAll(slice, 1800); // 30 minutes
+    }
+  } catch (_) {
+    // Non-fatal: falls back to Drive metadata lookup on cache miss
+  }
+}
+
+function getCachedThumbLinks_(eventId, fileIds) {
+  const result = {};
+  try {
+    const cache = CacheService.getScriptCache();
+    const keyToId = {};
+    const keys = fileIds.map(function (id) {
+      const k = thumbCacheKey_(eventId, id);
+      keyToId[k] = id;
+      return k;
+    });
+    const found = cache.getAll(keys);
+    Object.keys(found).forEach(function (k) {
+      if (found[k]) result[keyToId[k]] = found[k];
+    });
+  } catch (_) {}
+  return result;
+}
+
 function handleListFolder_(body) {
   const ctx = requireEventAccess_(body);
   const event = ctx.event;
@@ -628,6 +667,7 @@ function handleListFolder_(body) {
 
   const folders = [];
   const files = [];
+  const thumbEntries = {};
 
   for (let i = 0; i < children.length; i++) {
     const item = children[i];
@@ -638,6 +678,9 @@ function handleListFolder_(body) {
         modifiedTime: item.modifiedTime || ''
       });
     } else if (isMediaFile_(item)) {
+      if (item.thumbnailLink) {
+        thumbEntries[item.id] = item.thumbnailLink;
+      }
       const nameSizeKey = String(item.name || '').toLowerCase() + '|' + String(item.size || '');
       const matchedDestId = view === 'dest'
         ? item.id
@@ -665,6 +708,9 @@ function handleListFolder_(body) {
     }
   }
 
+  // Cache server-verified thumbnailLinks so subsequent thumbnail & preview calls skip Drive metadata round-trips
+  cacheThumbLinks_(event.id, thumbEntries);
+
   let sourceCount = null;
   if (view === 'source' && requestedFolderId === event.sourceFolderId) {
     sourceCount = files.length;
@@ -690,18 +736,92 @@ function handleThumbnails_(body) {
   const ctx = requireEventAccess_(body);
   const event = ctx.event;
   const fileIds = Array.isArray(body.fileIds) ? body.fileIds.slice(0, 16) : [];
-  const size = Math.min(Math.max(Number(body.size || 400), 160), 800);
+  const size = Math.min(Math.max(Number(body.size || 320), 160), 800);
 
   if (!fileIds.length) {
     return { ok: true, thumbnails: {} };
   }
 
   const token = ScriptApp.getOAuthToken();
+  const cachedLinks = getCachedThumbLinks_(event.id, fileIds);
+  const cacheMissIds = [];
+  const imgQueue = [];
+  const thumbnails = {};
+
+  // Fast path: use cached server-verified thumbnailLinks directly (0 Drive API metadata round-trips)
+  for (let i = 0; i < fileIds.length; i++) {
+    const id = fileIds[i];
+    if (cachedLinks[id]) {
+      imgQueue.push({
+        id: id,
+        fromCache: true,
+        request: {
+          url: resizeGoogleThumbUrl_(cachedLinks[id], size),
+          method: 'get',
+          headers: { Authorization: 'Bearer ' + token },
+          muteHttpExceptions: true
+        }
+      });
+    } else {
+      cacheMissIds.push(id);
+    }
+  }
+
+  // Fallback path for any uncached IDs (e.g., cache expired after 30 min)
+  if (cacheMissIds.length) {
+    enqueueThumbMetadataFallback_(event, cacheMissIds, size, token, imgQueue, thumbnails);
+  }
+
+  // Fetch all thumbnail JPEGs in one parallel batch
+  const staleIds = [];
+  if (imgQueue.length) {
+    const imgResponses = UrlFetchApp.fetchAll(imgQueue.map(function (q) { return q.request; }));
+    for (let j = 0; j < imgResponses.length; j++) {
+      const item = imgQueue[j];
+      const resp = imgResponses[j];
+      if (resp.getResponseCode() === 200) {
+        const blob = resp.getBlob();
+        const contentType = blob.getContentType() || 'image/jpeg';
+        thumbnails[item.id] = 'data:' + contentType + ';base64,' +
+          Utilities.base64Encode(blob.getBytes());
+      } else if (item.fromCache) {
+        staleIds.push(item.id);
+      } else {
+        thumbnails[item.id] = null;
+      }
+    }
+  }
+
+  // Self-heal if any cached signed thumbnailLink expired
+  if (staleIds.length) {
+    const retryQueue = [];
+    enqueueThumbMetadataFallback_(event, staleIds, size, token, retryQueue, thumbnails);
+    if (retryQueue.length) {
+      const retryResps = UrlFetchApp.fetchAll(retryQueue.map(function (q) { return q.request; }));
+      for (let k = 0; k < retryResps.length; k++) {
+        const item = retryQueue[k];
+        const resp = retryResps[k];
+        if (resp.getResponseCode() === 200) {
+          const blob = resp.getBlob();
+          const contentType = blob.getContentType() || 'image/jpeg';
+          thumbnails[item.id] = 'data:' + contentType + ';base64,' +
+            Utilities.base64Encode(blob.getBytes());
+        } else {
+          thumbnails[item.id] = null;
+        }
+      }
+    }
+  }
+
+  return { ok: true, thumbnails: thumbnails };
+}
+
+function enqueueThumbMetadataFallback_(event, ids, size, token, imgQueue, thumbnails) {
   const allowedRoots = [event.sourceFolderId, event.destFolderId];
   const parentCache = {};
+  const freshCacheEntries = {};
 
-  // 1. Fetch metadata + thumbnailLink in parallel
-  const metaRequests = fileIds.map(function (id) {
+  const metaRequests = ids.map(function (id) {
     return {
       url: DRIVE_API + '/files/' + encodeURIComponent(id) +
         '?supportsAllDrives=true&fields=id,parents,mimeType,size,thumbnailLink',
@@ -712,12 +832,8 @@ function handleThumbnails_(body) {
   });
   const metaResponses = UrlFetchApp.fetchAll(metaRequests);
 
-  // 2. Validate membership and queue thumbnail image downloads
-  const imgQueue = [];
-  const thumbnails = {};
-
   for (let i = 0; i < metaResponses.length; i++) {
-    const id = fileIds[i];
+    const id = ids[i];
     if (metaResponses[i].getResponseCode() !== 200) {
       thumbnails[id] = null;
       continue;
@@ -729,11 +845,12 @@ function handleThumbnails_(body) {
     }
 
     if (meta.thumbnailLink) {
-      const sizedUrl = resizeGoogleThumbUrl_(meta.thumbnailLink, size);
+      freshCacheEntries[id] = meta.thumbnailLink;
       imgQueue.push({
         id: id,
+        fromCache: false,
         request: {
-          url: sizedUrl,
+          url: resizeGoogleThumbUrl_(meta.thumbnailLink, size),
           method: 'get',
           headers: { Authorization: 'Bearer ' + token },
           muteHttpExceptions: true
@@ -742,6 +859,7 @@ function handleThumbnails_(body) {
     } else if (meta.mimeType && meta.mimeType.indexOf('image/') === 0 && Number(meta.size || 0) <= 2500000) {
       imgQueue.push({
         id: id,
+        fromCache: false,
         request: {
           url: DRIVE_API + '/files/' + encodeURIComponent(id) + '?alt=media&supportsAllDrives=true',
           method: 'get',
@@ -754,23 +872,9 @@ function handleThumbnails_(body) {
     }
   }
 
-  if (imgQueue.length) {
-    const imgResponses = UrlFetchApp.fetchAll(imgQueue.map(function (q) { return q.request; }));
-    for (let j = 0; j < imgResponses.length; j++) {
-      const item = imgQueue[j];
-      const resp = imgResponses[j];
-      if (resp.getResponseCode() === 200) {
-        const blob = resp.getBlob();
-        const contentType = blob.getContentType() || 'image/jpeg';
-        thumbnails[item.id] = 'data:' + contentType + ';base64,' +
-          Utilities.base64Encode(blob.getBytes());
-      } else {
-        thumbnails[item.id] = null;
-      }
-    }
+  if (Object.keys(freshCacheEntries).length) {
+    cacheThumbLinks_(event.id, freshCacheEntries);
   }
-
-  return { ok: true, thumbnails: thumbnails };
 }
 
 function handlePreview_(body) {
@@ -781,6 +885,26 @@ function handlePreview_(body) {
 
   if (!fileId) throw new Error('Missing fileId');
 
+  const token = ScriptApp.getOAuthToken();
+
+  // Fast path: check cached thumbnailLink first to skip Drive API metadata lookup
+  const cached = getCachedThumbLinks_(event.id, [fileId])[fileId];
+  if (cached) {
+    const fastResp = UrlFetchApp.fetch(resizeGoogleThumbUrl_(cached, size), {
+      method: 'get',
+      headers: { Authorization: 'Bearer ' + token },
+      muteHttpExceptions: true
+    });
+    if (fastResp.getResponseCode() === 200) {
+      const blob = fastResp.getBlob();
+      const contentType = blob.getContentType() || 'image/jpeg';
+      return {
+        ok: true,
+        dataUrl: 'data:' + contentType + ';base64,' + Utilities.base64Encode(blob.getBytes())
+      };
+    }
+  }
+
   const meta = driveGetFileMeta_(
     fileId,
     'id,name,parents,mimeType,size,thumbnailLink,imageMediaMetadata(width,height)'
@@ -790,9 +914,11 @@ function handlePreview_(body) {
     throw authError_('Access denied for this file.');
   }
 
-  const token = ScriptApp.getOAuthToken();
   let url = '';
   if (meta.thumbnailLink) {
+    const fresh = {};
+    fresh[fileId] = meta.thumbnailLink;
+    cacheThumbLinks_(event.id, fresh);
     url = resizeGoogleThumbUrl_(meta.thumbnailLink, size);
   } else if (meta.mimeType && meta.mimeType.indexOf('image/') === 0 && Number(meta.size || 0) <= 6000000) {
     url = DRIVE_API + '/files/' + encodeURIComponent(fileId) + '?alt=media&supportsAllDrives=true';

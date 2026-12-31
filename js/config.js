@@ -11,8 +11,10 @@ export const APP_CONFIG = {
   apiUrl: 'https://script.google.com/macros/s/AKfycbyaOmrEHuTVDjXPYeYRWDiiwVxvuwdJHgrq7eVpDKvKuWCq_4pWwozBDYJQfaLeYWtwtQ/exec',
   // Optional: default event slug when none is provided in ?event=...
   defaultEventSlug: '',
-  // Number of thumbnails requested per Apps Script batch
-  thumbBatchSize: 12,
+  // Number of thumbnails requested per Apps Script batch (smaller = faster first paint)
+  thumbBatchSize: 8,
+  // Grid thumbnail resolution in pixels (crisp on mobile & desktop, fast over cellular)
+  thumbSize: 320,
   // Progressive chunk size for smooth scrolling on large galleries (800+ photos)
   renderChunkSize: 60,
   // Batch size for copy/remove operations so progress updates smoothly
