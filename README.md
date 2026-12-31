@@ -29,11 +29,13 @@ Pre-configured for **Seemantham** (`Seemantham_All_Photos`) and reusable for any
 1. Go to [script.google.com](https://script.google.com/) signed in as the Google account that owns your Drive folders (`b.risheekkumar@gmail.com`).
 2. Click **New Project** and name it `Event Photo Picker Backend`.
 3. Replace the contents of `Code.gs` with the code from [`apps-script/Code.gs`](apps-script/Code.gs).
-4. At the top of `Code.gs`, update:
+4. In the left sidebar of Apps Script, click **Services (+)** → select **Drive API** (v3) → click **Add**.
+5. At the top of `Code.gs`, update:
    - `DEFAULT_ADMIN_PASSWORD` (your private Admin password)
    - `INITIAL_EVENTS[0].password` (the Seemantham selector password you'll share with family)
    > `Seemantham_All_Photos` (`131tsFwxlhpeaWBKB-YTrUb2LXpv8Cr-s`) is already pre-filled! On first run, `Code.gs` automatically creates a sibling `Seemantham_Selected_Photos` folder in Google Drive (or you can paste your own folder ID).
-5. Click **Deploy → New deployment**:
+6. Select **`authorizeDrive`** in the top function dropdown and click **Run** to approve Google Drive access.
+7. Click **Deploy → New deployment**:
    - Type: **Web app**
    - Execute as: **Me**
    - Who has access: **Anyone**
