@@ -1,0 +1,20 @@
+/**
+ * Event Photo Picker — Frontend Configuration
+ *
+ * After deploying apps-script/Code.gs as a Google Apps Script Web App,
+ * paste your Web App URL ("https://script.google.com/macros/s/.../exec") below
+ * and commit to GitHub.
+ */
+export const APP_CONFIG = {
+  appName: 'Event Photo Picker',
+  // Paste your deployed Google Apps Script Web App URL here:
+  apiUrl: '',
+  // Optional: default event slug when none is provided in ?event=...
+  defaultEventSlug: '',
+  // Number of thumbnails requested per Apps Script batch
+  thumbBatchSize: 12,
+  // Progressive chunk size for smooth scrolling on large galleries (800+ photos)
+  renderChunkSize: 60,
+  // Batch size for copy/remove operations so progress updates smoothly
+  transferBatchSize: 5
+};
