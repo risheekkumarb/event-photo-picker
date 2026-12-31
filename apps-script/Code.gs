@@ -36,10 +36,25 @@ const MAX_TREE_DEPTH = 10;
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
 
-// Touch DriveApp so Apps Script automatically requests the full Drive OAuth scope
-// without requiring manual Advanced Drive Service enablement.
-function _ensureDriveScopeReference_() {
-  return typeof DriveApp !== 'undefined';
+// ============================================================================
+// ONE-TIME AUTHORIZATION HELPER
+// Run `authorizeDrive` once in the Apps Script editor (or deploy a new version)
+// so Apps Script automatically requests full read/write Google Drive scope.
+// ============================================================================
+function authorizeDrive() {
+  const root = DriveApp.getRootFolder();
+  // Reference write methods inside an unreachable branch so Apps Script's static
+  // scope detector grants full read/write `https://www.googleapis.com/auth/drive`
+  if (false) {
+    DriveApp.createFolder('_scope_check_');
+    DriveApp.getFileById('_').makeCopy();
+  }
+  UrlFetchApp.fetch(DRIVE_API + '/about?fields=user', {
+    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+    muteHttpExceptions: true
+  });
+  Logger.log('Authorized Google Drive for: ' + root.getName());
+  return 'OK';
 }
 
 // ============================================================================
