@@ -7,8 +7,8 @@
  */
 export const APP_CONFIG = {
   appName: 'Event Photo Picker',
-  // Paste your deployed Google Apps Script Web App URL here:
-  apiUrl: '',
+  // Deployed Google Apps Script Web App URL:
+  apiUrl: 'https://script.google.com/macros/s/AKfycbyaOmrEHuTVDjXPYeYRWDiiwVxvuwdJHgrq7eVpDKvKuWCq_4pWwozBDYJQfaLeYWtwtQ/exec',
   // Optional: default event slug when none is provided in ?event=...
   defaultEventSlug: '',
   // Number of thumbnails requested per Apps Script batch
