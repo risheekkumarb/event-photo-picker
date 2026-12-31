@@ -1,13 +1,14 @@
 /**
  * Full-Screen Mobile-First Cinema Lightbox
- * - Swipe left/right on touch screens + keyboard arrows / Escape
+ * - Swipe left/right on touch screens + keyboard arrows / Escape / Space (toggle select)
  * - Double-tap or button 2x zoom & drag-pan
  * - Preloads next 2 and previous 1 HD previews for instant flipping
- * - One-tap "Copy to Selected" or "Remove from Selected" right inside preview
+ * - Instant (0ms optimistic) Select & Deselect in BOTH All Photos and Selected Folder
+ * - Live subtle batch-sync status badge (no blocking per-photo network wait!)
  * - View + Select only (no download button)
  */
 import { fetchPreviewImage, getCachedThumb } from '../api.js';
-import { escapeHtml, formatDuration, formatFileSize } from '../utils.js';
+import { formatDuration, formatFileSize } from '../utils.js';
 
 let activeLightbox = null;
 
@@ -17,13 +18,20 @@ export function closeLightbox() {
   activeLightbox = null;
 }
 
+export function refreshLightboxState() {
+  if (activeLightbox) {
+    activeLightbox.refresh();
+  }
+}
+
 export function openLightbox({
   files,
   startIndex,
   view,
   getToken,
-  onCopySingle,
-  onRemoveSingle
+  getSyncSummary,
+  onToggleSelect,
+  onFlushSync
 }) {
   closeLightbox();
   const root = document.getElementById('lightbox-root');
@@ -33,7 +41,6 @@ export function openLightbox({
   let zoomed = false;
   let panX = 0;
   let panY = 0;
-  let busy = false;
   let loadSeq = 0;
 
   // Touch gesture state
@@ -69,7 +76,7 @@ export function openLightbox({
         </button>
 
         <div class="lb-img-wrap" id="lb-img-wrap">
-          <div class="lb-spinner" id="lb-spinner"></div>
+          <div class="lb-spinner" id="lb-spinner" hidden></div>
           <img class="lb-img" id="lb-img" alt="" draggable="false">
           <div class="lb-video-badge" id="lb-video-badge" hidden></div>
         </div>
@@ -80,7 +87,10 @@ export function openLightbox({
       </div>
 
       <footer class="lb-bottombar">
-        <div class="lb-counter" id="lb-counter"></div>
+        <div class="lb-counter-wrap">
+          <div class="lb-counter" id="lb-counter"></div>
+          <div class="lb-sync-status" id="lb-sync-status"></div>
+        </div>
         <div class="lb-action-slot" id="lb-action-slot"></div>
       </footer>
     </div>
@@ -91,6 +101,7 @@ export function openLightbox({
   const filenameEl = root.querySelector('#lb-filename');
   const submetaEl = root.querySelector('#lb-submeta');
   const counterEl = root.querySelector('#lb-counter');
+  const syncStatusEl = root.querySelector('#lb-sync-status');
   const actionSlotEl = root.querySelector('#lb-action-slot');
   const videoBadgeEl = root.querySelector('#lb-video-badge');
   const stageEl = root.querySelector('#lb-stage');
@@ -121,57 +132,63 @@ export function openLightbox({
     applyTransform();
   }
 
-  function renderActionBar(file) {
-    if (view === 'dest') {
-      actionSlotEl.innerHTML = `
-        <button type="button" class="btn btn--danger" id="lb-action-btn" ${busy ? 'disabled' : ''}>
-          ${busy ? 'Removing...' : 'Remove from Selected'}
+  function renderSyncStatus() {
+    if (!getSyncSummary) {
+      syncStatusEl.innerHTML = '';
+      return;
+    }
+    const s = getSyncSummary();
+    if (s.syncing) {
+      syncStatusEl.innerHTML = `<span class="lb-sync-dot lb-sync-dot--busy"></span> Syncing ${s.inFlight}…`;
+    } else if (s.pending > 0) {
+      syncStatusEl.innerHTML = `
+        <button type="button" class="lb-sync-link" id="lb-sync-now">
+          <span class="lb-sync-dot lb-sync-dot--queued"></span> ${s.pending} queued &middot; Sync now
         </button>
       `;
-    } else if (file.isSelected) {
+      syncStatusEl.querySelector('#lb-sync-now')?.addEventListener('click', () => {
+        if (onFlushSync) onFlushSync();
+      });
+    } else {
+      syncStatusEl.innerHTML = '';
+    }
+  }
+
+  function renderActionBar(file) {
+    renderSyncStatus();
+    if (!file) return;
+
+    if (file.isSelected) {
+      const pendingLabel = file.syncState === 'pending-copy' ? 'Queued' : 'Selected';
       actionSlotEl.innerHTML = `
-        <span class="lb-selected-pill">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
-          In Selected Folder
-        </span>
+        <div class="lb-selected-group">
+          <span class="lb-selected-pill ${file.syncState === 'pending-copy' ? 'lb-selected-pill--queued' : ''}">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+            ${pendingLabel}
+          </span>
+          <button type="button" class="btn btn--lb-deselect" id="lb-toggle-btn">
+            Deselect
+          </button>
+        </div>
       `;
     } else {
       actionSlotEl.innerHTML = `
-        <button type="button" class="btn btn--primary" id="lb-action-btn" ${busy ? 'disabled' : ''}>
-          ${busy ? 'Copying...' : 'Copy to Selected Folder'}
+        <button type="button" class="btn btn--primary" id="lb-toggle-btn">
+          Select Photo
         </button>
       `;
     }
 
-    const actionBtn = actionSlotEl.querySelector('#lb-action-btn');
-    if (actionBtn) {
-      actionBtn.addEventListener('click', async () => {
-        if (busy) return;
-        busy = true;
-        renderActionBar(file);
-        try {
-          if (view === 'dest') {
-            const removed = await onRemoveSingle(file);
-            if (removed) {
-              files.splice(index, 1);
-              if (!files.length) {
-                closeLightbox();
-                return;
-              }
-              if (index >= files.length) index = files.length - 1;
-              busy = false;
-              showCurrent();
-              return;
-            }
-          } else {
-            await onCopySingle(file);
-          }
-        } finally {
-          busy = false;
-          if (files[index]) renderActionBar(files[index]);
-        }
-      });
-    }
+    actionSlotEl.querySelector('#lb-toggle-btn')?.addEventListener('click', handleToggleCurrent);
+  }
+
+  function handleToggleCurrent() {
+    const file = files[index];
+    if (!file) return;
+    onToggleSelect(file);
+    // In Selected Folder view, if deselected we keep it visible with "Select Photo" (undo!)
+    // until user leaves or refreshes so accidental taps can be undone in 1 tap.
+    renderActionBar(file);
   }
 
   function preloadNeighbors() {
@@ -262,6 +279,9 @@ export function openLightbox({
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
       go(-1);
+    } else if (e.key === ' ') {
+      e.preventDefault();
+      handleToggleCurrent();
     } else if (e.key === 'z' || e.key === 'Z') {
       e.preventDefault();
       toggleZoom();
@@ -308,7 +328,6 @@ export function openLightbox({
     const dy = (e.changedTouches[0]?.clientY || touchStartY) - touchStartY;
 
     if (Math.abs(dx) < 10 && Math.abs(dy) < 10) {
-      // Detect double tap
       if (now - lastTapTime < 280) {
         toggleZoom();
         lastTapTime = 0;
@@ -333,6 +352,11 @@ export function openLightbox({
   showCurrent();
 
   activeLightbox = {
+    refresh() {
+      if (files[index]) {
+        renderActionBar(files[index]);
+      }
+    },
     cleanup() {
       window.removeEventListener('keydown', onKeyDown);
       document.body.classList.remove('no-scroll');

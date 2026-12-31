@@ -1,10 +1,10 @@
 /**
  * Selector Workspace View (Mobile-First Dual-Folder Photo Picker)
- * - Navigate both Source Folder ("All Photos") and Destination Folder ("Selected")
- * - Full subfolder breadcrumb navigation inside both folders
- * - Lazy-loaded batched thumbnails via IntersectionObserver (handles 840+ DSLR photos smoothly)
- * - Filter (All / Not Selected / Selected), Sort, Filename Search, Density toggle
- * - Floating bottom batch Copy / Remove bar with live progress
+ * - Instant optimistic Select / Deselect (0ms UI lag in both Grid and Lightbox)
+ * - Smart background batch sync: flushes automatically at N queued items (default 5)
+ *   OR after idle timeout (default 4s), or immediately on "Sync Now" / tab switch
+ * - Full subfolder breadcrumb navigation inside both Source & Selected folders
+ * - Lazy-loaded batched thumbnails via IntersectionObserver + IndexedDB cache
  */
 import { APP_CONFIG } from '../config.js';
 import { apiCall, getCachedThumb, isDemoMode, ThumbnailLoader } from '../api.js';
@@ -18,7 +18,7 @@ import {
   showToast,
   sortMediaFiles
 } from '../utils.js';
-import { closeLightbox, openLightbox } from './lightbox.js';
+import { closeLightbox, openLightbox, refreshLightboxState } from './lightbox.js';
 import { moonIcon, sunIcon } from './gate.js';
 
 let activeCleanup = null;
@@ -36,10 +36,335 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
   const thumbLoader = new ThumbnailLoader(() => state.session && state.session.token);
   let tileObserver = null;
   let sentinelObserver = null;
-  let transferBusy = false;
-  let transferProgress = null; // { done, total, verb }
   let destroyed = false;
 
+  // ==========================================================================
+  // OPTIMISTIC BATCH SYNC QUEUE (Volume OR Idle-Time triggered)
+  // ==========================================================================
+  const syncState = {
+    pendingCopies: new Set(),      // sourceFileIds waiting to be copied
+    pendingRemoves: new Map(),     // destFileId -> { sourceFileId, name }
+    inFlightCopies: new Set(),     // sourceFileIds currently copying
+    inFlightRemoves: new Set(),    // destFileIds currently removing
+    desiredSelected: new Map(),    // sourceOrDestKey -> boolean (resolves mid-flight toggles)
+    idleTimer: null,
+    flushing: false,
+    flushPromise: null,
+    lastError: null
+  };
+
+  function getPendingCount() {
+    return syncState.pendingCopies.size + syncState.pendingRemoves.size;
+  }
+
+  function getInFlightCount() {
+    return syncState.inFlightCopies.size + syncState.inFlightRemoves.size;
+  }
+
+  function getSyncSummary() {
+    return {
+      pending: getPendingCount(),
+      inFlight: getInFlightCount(),
+      syncing: syncState.flushing,
+      error: syncState.lastError
+    };
+  }
+
+  function scheduleSync() {
+    clearTimeout(syncState.idleTimer);
+    syncState.lastError = null;
+    const threshold = APP_CONFIG.syncBatchThreshold || 5;
+    const idleMs = APP_CONFIG.syncIdleMs || 4000;
+
+    if (getPendingCount() >= threshold) {
+      flushSyncQueue();
+    } else if (getPendingCount() > 0) {
+      syncState.idleTimer = setTimeout(() => {
+        syncState.idleTimer = null;
+        flushSyncQueue();
+      }, idleMs);
+    }
+    updateSyncUI();
+  }
+
+  /**
+   * Instant optimistic select/deselect for both All Photos and Selected Folder.
+   * Zero blocking network wait! Changes batch-sync automatically by volume or time.
+   */
+  function toggleFileSelection(file) {
+    if (!file) return;
+
+    if (state.view === 'source') {
+      const sourceId = file.id;
+      const wantSelected = !file.isSelected;
+      syncState.desiredSelected.set(sourceId, wantSelected);
+
+      if (wantSelected) {
+        // Optimistically mark selected immediately
+        file.isSelected = true;
+        state.counts.destTotal = (state.counts.destTotal || 0) + 1;
+
+        if (file.destFileId && syncState.pendingRemoves.has(file.destFileId)) {
+          // Was queued for removal — just cancel removal! (0 API calls)
+          syncState.pendingRemoves.delete(file.destFileId);
+          file.syncState = null;
+        } else if (!file.destFileId || syncState.inFlightRemoves.has(file.destFileId)) {
+          // Queue for copy (or let in-flight remove finish and re-copy)
+          if (!syncState.inFlightCopies.has(sourceId) && !syncState.inFlightRemoves.has(file.destFileId)) {
+            syncState.pendingCopies.add(sourceId);
+          }
+          file.syncState = 'pending-copy';
+        }
+      } else {
+        // Optimistically deselect immediately
+        file.isSelected = false;
+        state.counts.destTotal = Math.max(0, (state.counts.destTotal || 0) - 1);
+
+        if (syncState.pendingCopies.has(sourceId)) {
+          // Wasn't copied to Drive yet — just drop from queue! (0 API calls)
+          syncState.pendingCopies.delete(sourceId);
+          file.syncState = null;
+        } else if (file.destFileId) {
+          // Already copied to Drive — queue background removal of the copy in Selected folder
+          if (!syncState.inFlightRemoves.has(file.destFileId)) {
+            syncState.pendingRemoves.set(file.destFileId, { sourceFileId: sourceId, name: file.name });
+          }
+          file.syncState = 'pending-remove';
+        } else {
+          // Currently copying in-flight: flush handler will see desiredSelected=false and remove once copy returns
+          file.syncState = 'pending-remove';
+        }
+      }
+
+      syncCardDom(file);
+      updateTabCountsDom();
+      scheduleSync();
+      refreshLightboxState();
+      return;
+    }
+
+    // Selected Folder view (file.id IS the destFileId)
+    const destId = file.id;
+    const wantSelected = !file.isSelected;
+    syncState.desiredSelected.set(destId, wantSelected);
+
+    if (!wantSelected) {
+      file.isSelected = false;
+      file.syncState = 'pending-remove';
+      state.counts.destTotal = Math.max(0, (state.counts.destTotal || 0) - 1);
+      if (!syncState.inFlightRemoves.has(destId)) {
+        syncState.pendingRemoves.set(destId, { sourceFileId: file.sourceFileId || null, name: file.name });
+      }
+    } else {
+      // Undo deselect before it flushed (or re-copy if already removed & we know sourceFileId)
+      if (syncState.pendingRemoves.has(destId)) {
+        syncState.pendingRemoves.delete(destId);
+        file.isSelected = true;
+        file.syncState = null;
+        state.counts.destTotal = (state.counts.destTotal || 0) + 1;
+      } else if (file.sourceFileId) {
+        file.isSelected = true;
+        file.syncState = 'pending-copy';
+        state.counts.destTotal = (state.counts.destTotal || 0) + 1;
+        syncState.pendingCopies.add(file.sourceFileId);
+      } else {
+        showToast('Already removed from Selected folder.', 'info');
+        return;
+      }
+    }
+
+    syncCardDom(file);
+    updateTabCountsDom();
+    scheduleSync();
+    refreshLightboxState();
+  }
+
+  async function flushSyncQueue() {
+    clearTimeout(syncState.idleTimer);
+    syncState.idleTimer = null;
+
+    if (syncState.flushing) {
+      return syncState.flushPromise;
+    }
+    if (getPendingCount() === 0) {
+      return;
+    }
+
+    syncState.flushing = true;
+    syncState.lastError = null;
+    updateSyncUI();
+
+    const batchSize = APP_CONFIG.transferBatchSize || 5;
+
+    syncState.flushPromise = (async () => {
+      let totalCopied = 0;
+      let totalRemoved = 0;
+
+      try {
+        while (!destroyed && (syncState.pendingCopies.size > 0 || syncState.pendingRemoves.size > 0)) {
+          // 1. Flush a batch of copies
+          if (syncState.pendingCopies.size > 0) {
+            const copyIds = Array.from(syncState.pendingCopies).slice(0, batchSize);
+            copyIds.forEach((id) => {
+              syncState.pendingCopies.delete(id);
+              syncState.inFlightCopies.add(id);
+            });
+            updateSyncUI();
+
+            try {
+              const res = await apiCall('copyFiles', { fileIds: copyIds }, state.session.token);
+              if (destroyed) return;
+
+              const doneMap = new Map();
+              (res.copied || []).forEach((item) => {
+                totalCopied++;
+                doneMap.set(item.sourceId, item.destId);
+              });
+              (res.skipped || []).forEach((item) => {
+                doneMap.set(item.sourceId, item.destId);
+              });
+
+              copyIds.forEach((srcId) => {
+                syncState.inFlightCopies.delete(srcId);
+                const destId = doneMap.get(srcId);
+                const f = state.files.find((x) => x.id === srcId || x.sourceFileId === srcId);
+
+                if (destId) {
+                  if (f) f.destFileId = destId;
+                  // If user deselected this photo while copy was in flight, queue removal now!
+                  if (syncState.desiredSelected.get(srcId) === false) {
+                    syncState.pendingRemoves.set(destId, { sourceFileId: srcId, name: f ? f.name : '' });
+                    if (f) {
+                      f.isSelected = false;
+                      f.syncState = 'pending-remove';
+                    }
+                  } else if (f) {
+                    f.isSelected = true;
+                    f.syncState = null;
+                  }
+                  if (f) syncCardDom(f);
+                } else {
+                  // Copy failed for this item — re-queue for retry
+                  if (syncState.desiredSelected.get(srcId) !== false) {
+                    syncState.pendingCopies.add(srcId);
+                    syncState.lastError = 'Some photos could not be copied. Tap Retry.';
+                  }
+                }
+              });
+
+              if (res.destTotal != null && getPendingCount() === 0) {
+                state.counts.destTotal = res.destTotal;
+                updateTabCountsDom();
+              }
+            } catch (err) {
+              // Network error — put batch back in queue for retry
+              copyIds.forEach((srcId) => {
+                syncState.inFlightCopies.delete(srcId);
+                if (syncState.desiredSelected.get(srcId) !== false) {
+                  syncState.pendingCopies.add(srcId);
+                }
+              });
+              syncState.lastError = err.message || 'Sync paused due to network error.';
+              break;
+            }
+          }
+
+          // 2. Flush a batch of removals (copies inside Selected folder only)
+          if (syncState.pendingRemoves.size > 0) {
+            const removeEntries = Array.from(syncState.pendingRemoves.entries()).slice(0, batchSize);
+            const removeIds = removeEntries.map(([destId]) => destId);
+            removeIds.forEach((id) => {
+              syncState.pendingRemoves.delete(id);
+              syncState.inFlightRemoves.add(id);
+            });
+            updateSyncUI();
+
+            try {
+              const res = await apiCall('removeFiles', { fileIds: removeIds }, state.session.token);
+              if (destroyed) return;
+
+              const removedSet = new Set((res.removed || []).map((r) => r.id));
+              totalRemoved += removedSet.size;
+
+              removeEntries.forEach(([destId, info]) => {
+                syncState.inFlightRemoves.delete(destId);
+                const f = state.files.find((x) => x.destFileId === destId || x.id === destId);
+                const key = info.sourceFileId || destId;
+
+                if (removedSet.has(destId)) {
+                  if (f && state.view === 'source') {
+                    f.destFileId = null;
+                  }
+                  // If user re-selected this photo while remove was in flight, re-queue copy now!
+                  if (syncState.desiredSelected.get(key) === true && info.sourceFileId) {
+                    syncState.pendingCopies.add(info.sourceFileId);
+                    if (f) {
+                      f.isSelected = true;
+                      f.syncState = 'pending-copy';
+                    }
+                  } else if (f) {
+                    f.isSelected = false;
+                    f.syncState = null;
+                  }
+                  if (f) syncCardDom(f);
+                } else {
+                  if (syncState.desiredSelected.get(key) === false) {
+                    syncState.pendingRemoves.set(destId, info);
+                    syncState.lastError = 'Some deselections could not sync. Tap Retry.';
+                  }
+                }
+              });
+
+              if (res.destTotal != null && getPendingCount() === 0) {
+                state.counts.destTotal = res.destTotal;
+                updateTabCountsDom();
+              }
+            } catch (err) {
+              removeEntries.forEach(([destId, info]) => {
+                syncState.inFlightRemoves.delete(destId);
+                const key = info.sourceFileId || destId;
+                if (syncState.desiredSelected.get(key) === false) {
+                  syncState.pendingRemoves.set(destId, info);
+                }
+              });
+              syncState.lastError = err.message || 'Sync paused due to network error.';
+              break;
+            }
+          }
+
+          if (syncState.lastError) break;
+        }
+      } finally {
+        syncState.flushing = false;
+        syncState.flushPromise = null;
+        if (!destroyed) {
+          updateSyncUI();
+          refreshLightboxState();
+          if (!syncState.lastError && (totalCopied > 0 || totalRemoved > 0)) {
+            const parts = [];
+            if (totalCopied > 0) parts.push(`copied ${totalCopied}`);
+            if (totalRemoved > 0) parts.push(`deselected ${totalRemoved}`);
+            showToast(`Synced to Drive (${parts.join(', ')})`, 'success', 2200);
+          }
+        }
+      }
+    })();
+
+    return syncState.flushPromise;
+  }
+
+  // Warn before closing tab if selections haven't synced yet
+  const onBeforeUnload = (e) => {
+    if (getPendingCount() > 0 || syncState.flushing) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  };
+  window.addEventListener('beforeunload', onBeforeUnload);
+
+  // ==========================================================================
+  // FOLDER LOADING & FILTERING
+  // ==========================================================================
   const getFilteredFiles = () => {
     let list = state.files;
     if (state.view === 'source') {
@@ -57,6 +382,14 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
   };
 
   async function loadFolder(view = state.view, folderId = null) {
+    // Always sync pending changes before opening Selected Folder or refreshing so counts match Drive
+    if (getPendingCount() > 0 || syncState.flushing) {
+      state.loadingFolder = true;
+      render();
+      await flushSyncQueue();
+      if (destroyed) return;
+    }
+
     state.view = view;
     state.folderId = folderId;
     state.checkedIds.clear();
@@ -75,7 +408,7 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
       state.folderId = res.folderId;
       state.breadcrumbs = res.breadcrumbs || [];
       state.folders = (res.folders || []).slice().sort((a, b) => compareNatural(a.name, b.name));
-      state.files = res.files || [];
+      state.files = (res.files || []).map((f) => ({ ...f, syncState: null }));
       if (res.counts) {
         if (res.counts.sourceRootCount != null) {
           state.counts.sourceRootCount = res.counts.sourceRootCount;
@@ -100,189 +433,169 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
     }
   }
 
-  async function copyFileIds(ids) {
-    if (!ids.length || transferBusy) return;
-    transferBusy = true;
-    const batchSize = APP_CONFIG.transferBatchSize || 5;
-    let copiedTotal = 0;
-    let skippedTotal = 0;
-    let failedTotal = 0;
-
-    transferProgress = { done: 0, total: ids.length, verb: 'Copying' };
-    renderTransferBar();
-
-    try {
-      for (let i = 0; i < ids.length; i += batchSize) {
-        const slice = ids.slice(i, i + batchSize);
-        const res = await apiCall('copyFiles', { fileIds: slice }, state.session.token);
-        if (destroyed) return;
-
-        (res.copied || []).forEach((item) => {
-          copiedTotal++;
-          const f = state.files.find((x) => x.id === item.sourceId);
-          if (f) {
-            f.isSelected = true;
-            f.destFileId = item.destId;
-          }
-          state.checkedIds.delete(item.sourceId);
-        });
-        (res.skipped || []).forEach((item) => {
-          skippedTotal++;
-          const f = state.files.find((x) => x.id === item.sourceId);
-          if (f) {
-            f.isSelected = true;
-            f.destFileId = item.destId;
-          }
-          state.checkedIds.delete(item.sourceId);
-        });
-        failedTotal += (res.failed || []).length;
-        if (res.destTotal != null) {
-          state.counts.destTotal = res.destTotal;
-        }
-
-        transferProgress = {
-          done: Math.min(i + slice.length, ids.length),
-          total: ids.length,
-          verb: 'Copying'
-        };
-        renderTransferBar();
-      }
-
-      if (copiedTotal > 0) {
-        showToast(
-          `Copied ${copiedTotal} photo${copiedTotal === 1 ? '' : 's'} to Selected folder` +
-          (skippedTotal ? ` (${skippedTotal} already selected)` : ''),
-          'success'
-        );
-      } else if (skippedTotal > 0) {
-        showToast('All selected photos are already in the Selected folder.', 'info');
-      }
-      if (failedTotal > 0) {
-        showToast(`${failedTotal} photo(s) could not be copied. Please retry.`, 'error');
-      }
-    } catch (err) {
-      showToast(err.message || 'Transfer failed.', 'error');
-    } finally {
-      transferBusy = false;
-      transferProgress = null;
-      if (!destroyed) render();
-    }
-  }
-
-  async function removeFileIds(ids) {
-    if (!ids.length || transferBusy) return false;
+  // Bulk remove in Selected Folder tab (with confirmation)
+  async function removeBulkFromDest(ids) {
+    if (!ids.length) return;
     const confirmed = await showConfirmModal({
       title: `Remove ${ids.length} photo${ids.length === 1 ? '' : 's'} from Selected?`,
       message: 'This moves the copied photo(s) in the Selected folder to Google Drive Trash. Your original photos in the Source folder stay completely safe.',
       confirmLabel: 'Remove from Selected',
       danger: true
     });
-    if (!confirmed) return false;
+    if (!confirmed) return;
 
-    transferBusy = true;
-    const batchSize = APP_CONFIG.transferBatchSize || 5;
-    let removedCount = 0;
-    const removedSet = new Set();
-
-    transferProgress = { done: 0, total: ids.length, verb: 'Removing' };
-    renderTransferBar();
-
-    try {
-      for (let i = 0; i < ids.length; i += batchSize) {
-        const slice = ids.slice(i, i + batchSize);
-        const res = await apiCall('removeFiles', { fileIds: slice }, state.session.token);
-        if (destroyed) return false;
-        (res.removed || []).forEach((item) => {
-          removedCount++;
-          removedSet.add(item.id);
-          state.checkedIds.delete(item.id);
-        });
-        if (res.destTotal != null) {
-          state.counts.destTotal = res.destTotal;
-        }
-        transferProgress = {
-          done: Math.min(i + slice.length, ids.length),
-          total: ids.length,
-          verb: 'Removing'
-        };
-        renderTransferBar();
+    ids.forEach((id) => {
+      const f = state.files.find((x) => x.id === id);
+      if (f && f.isSelected) {
+        toggleFileSelection(f);
       }
-
-      if (removedCount > 0) {
-        state.files = state.files.filter((f) => !removedSet.has(f.id));
-        showToast(`Removed ${removedCount} photo${removedCount === 1 ? '' : 's'} from Selected.`, 'success');
-      }
-      return removedCount > 0;
-    } catch (err) {
-      showToast(err.message || 'Could not remove photos.', 'error');
-      return false;
-    } finally {
-      transferBusy = false;
-      transferProgress = null;
-      if (!destroyed) render();
+      state.checkedIds.delete(id);
+    });
+    await flushSyncQueue();
+    if (!destroyed) {
+      state.files = state.files.filter((f) => f.isSelected);
+      render();
     }
   }
 
-  function renderTransferBar() {
+  // ==========================================================================
+  // TARGETED DOM UPDATES (Instant 0ms feedback without re-rendering whole grid)
+  // ==========================================================================
+  function updateTabCountsDom() {
+    const destBadge = root.querySelector('.folder-tab[data-view="dest"] .tab-count');
+    if (destBadge) {
+      destBadge.textContent = String(state.counts.destTotal || 0);
+    }
+    const summaryEl = root.querySelector('#result-summary');
+    if (summaryEl && state.view === 'source') {
+      const filtered = getFilteredFiles();
+      const visibleCount = Math.min(filtered.length, state.visibleLimit);
+      const selectedInView = state.files.filter((f) => f.isSelected).length;
+      summaryEl.textContent = `Showing ${visibleCount} of ${filtered.length} photos · ${selectedInView} selected in this folder`;
+    }
+  }
+
+  function syncCardDom(file) {
+    const card = root.querySelector(`.photo-card[data-id="${CSS.escape(file.id)}"]`);
+    if (!card) return;
+
+    if (state.view === 'source') {
+      const isSelected = Boolean(file.isSelected);
+      const isQueued = file.syncState === 'pending-copy';
+      card.classList.toggle('is-already-selected', isSelected && !isQueued);
+      card.classList.toggle('is-checked', isSelected);
+
+      const cb = card.querySelector('.photo-card__check');
+      if (cb) {
+        cb.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+        cb.setAttribute('aria-label', `${isSelected ? 'Deselect' : 'Select'} ${file.name}`);
+      }
+
+      const media = card.querySelector('.photo-card__media');
+      if (media) {
+        let badge = media.querySelector('.media-badge--selected, .media-badge--queued');
+        if (isSelected) {
+          if (!badge) {
+            badge = document.createElement('span');
+            media.appendChild(badge);
+          }
+          if (isQueued) {
+            badge.className = 'media-badge media-badge--queued';
+            badge.textContent = 'Queued';
+          } else {
+            badge.className = 'media-badge media-badge--selected';
+            badge.textContent = '\u2713 Selected';
+          }
+        } else if (badge) {
+          badge.remove();
+        }
+      }
+    } else {
+      card.classList.toggle('is-deselected-dest', !file.isSelected);
+    }
+  }
+
+  function updateSyncUI() {
     const bar = root.querySelector('#transfer-bar');
     if (!bar) return;
 
-    const count = state.checkedIds.size;
-    if (!transferProgress && count === 0) {
-      bar.classList.remove('is-visible');
-      bar.innerHTML = '';
+    // Selected Folder bulk checkbox bar takes priority if user checked items there
+    if (state.view === 'dest' && state.checkedIds.size > 0 && !syncState.flushing) {
+      bar.classList.add('is-visible');
+      bar.innerHTML = `
+        <div class="transfer-bar__inner">
+          <div class="transfer-bar__info">
+            <strong>${state.checkedIds.size}</strong> <span>selected to remove</span>
+            <button type="button" class="link-btn" id="btn-clear-checked">Clear</button>
+          </div>
+          <button type="button" class="btn btn--danger btn--sm" id="btn-remove-bulk">
+            Remove Selected
+          </button>
+        </div>
+      `;
+      bar.querySelector('#btn-clear-checked')?.addEventListener('click', () => {
+        state.checkedIds.clear();
+        syncDestChecksDom();
+        updateSyncUI();
+      });
+      bar.querySelector('#btn-remove-bulk')?.addEventListener('click', () => {
+        removeBulkFromDest(Array.from(state.checkedIds));
+      });
       return;
     }
 
-    bar.classList.add('is-visible');
-    if (transferProgress) {
-      const pct = Math.round((transferProgress.done / Math.max(1, transferProgress.total)) * 100);
+    const pending = getPendingCount();
+    const inFlight = getInFlightCount();
+
+    if (syncState.flushing) {
+      const total = pending + inFlight;
+      bar.classList.add('is-visible');
       bar.innerHTML = `
-        <div class="transfer-bar__progress">
-          <div class="transfer-bar__progress-head">
-            <span>${escapeHtml(transferProgress.verb)} ${transferProgress.done} of ${transferProgress.total}...</span>
-            <span>${pct}%</span>
+        <div class="sync-bar">
+          <div class="sync-bar__left">
+            <span class="sync-spinner"></span>
+            <span>Syncing ${total} change${total === 1 ? '' : 's'} to Google Drive…</span>
           </div>
-          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
         </div>
       `;
       return;
     }
 
-    bar.innerHTML = `
-      <div class="transfer-bar__inner">
-        <div class="transfer-bar__info">
-          <strong>${count}</strong> <span>selected</span>
-          <button type="button" class="link-btn" id="btn-clear-checked">Clear</button>
+    if (syncState.lastError && pending > 0) {
+      bar.classList.add('is-visible');
+      bar.innerHTML = `
+        <div class="sync-bar">
+          <div class="sync-bar__left sync-bar__left--err">
+            <span>${escapeHtml(syncState.lastError)} (${pending} pending)</span>
+          </div>
+          <button type="button" class="btn btn--primary btn--sm" id="btn-sync-now">Retry Sync</button>
         </div>
-        ${state.view === 'source'
-          ? `<button type="button" class="btn btn--primary" id="btn-transfer-action">
-               Copy to Selected &rarr;
-             </button>`
-          : `<button type="button" class="btn btn--danger" id="btn-transfer-action">
-               Remove Selected
-             </button>`
-        }
-      </div>
-    `;
+      `;
+      bar.querySelector('#btn-sync-now')?.addEventListener('click', () => flushSyncQueue());
+      return;
+    }
 
-    bar.querySelector('#btn-clear-checked')?.addEventListener('click', () => {
-      state.checkedIds.clear();
-      syncSelectionDom();
-      renderTransferBar();
-    });
+    if (pending > 0) {
+      const threshold = APP_CONFIG.syncBatchThreshold || 5;
+      bar.classList.add('is-visible');
+      bar.innerHTML = `
+        <div class="sync-bar">
+          <div class="sync-bar__left">
+            <span class="lb-sync-dot lb-sync-dot--queued"></span>
+            <span><strong>${pending}</strong> queued &middot; auto-syncs at ${threshold} or in a few sec</span>
+          </div>
+          <button type="button" class="btn btn--primary btn--sm" id="btn-sync-now">Sync Now</button>
+        </div>
+      `;
+      bar.querySelector('#btn-sync-now')?.addEventListener('click', () => flushSyncQueue());
+      return;
+    }
 
-    bar.querySelector('#btn-transfer-action')?.addEventListener('click', () => {
-      const ids = Array.from(state.checkedIds);
-      if (state.view === 'source') {
-        copyFileIds(ids);
-      } else {
-        removeFileIds(ids);
-      }
-    });
+    bar.classList.remove('is-visible');
+    bar.innerHTML = '';
   }
 
-  function syncSelectionDom() {
+  function syncDestChecksDom() {
     root.querySelectorAll('.photo-card').forEach((card) => {
       const id = card.dataset.id;
       const checked = state.checkedIds.has(id);
@@ -292,6 +605,9 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
     });
   }
 
+  // ==========================================================================
+  // OBSERVERS & RENDERING
+  // ==========================================================================
   function setupObservers() {
     if (tileObserver) tileObserver.disconnect();
     if (sentinelObserver) sentinelObserver.disconnect();
@@ -369,7 +685,7 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
     if (countInfo) {
       const selectedInView = state.files.filter((f) => f.isSelected).length;
       if (state.view === 'source') {
-        countInfo.textContent = `Showing ${visible.length} of ${filtered.length} photos · ${selectedInView} already selected in this folder`;
+        countInfo.textContent = `Showing ${visible.length} of ${filtered.length} photos · ${selectedInView} selected in this folder`;
       } else {
         countInfo.textContent = `Showing ${visible.length} of ${filtered.length} selected photo${filtered.length === 1 ? '' : 's'}`;
       }
@@ -383,7 +699,7 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
           </div>
           <h3>${state.view === 'dest' ? 'No selected photos yet' : 'No matching photos'}</h3>
           <p>${state.view === 'dest'
-            ? 'Switch to All Photos, pick your favorites, and tap Copy to Selected.'
+            ? 'Switch to All Photos and tap photos to select them — they sync automatically to this folder.'
             : (state.searchQuery || state.filter !== 'all'
                 ? 'Try clearing your search or changing the filter.'
                 : 'This folder has no photos or videos yet.')
@@ -425,21 +741,33 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
     const photosHtml = visible.length ? `
       <div class="photo-grid photo-grid--${state.density}">
         ${visible.map((file, idx) => {
-          const isChecked = state.checkedIds.has(file.id);
           const isVideo = String(file.mimeType || '').startsWith('video/');
-          const showSelectedBadge = state.view === 'source' && file.isSelected;
+          const isSource = state.view === 'source';
+          const isSelected = Boolean(file.isSelected);
+          const isQueued = file.syncState === 'pending-copy';
+          const isChecked = isSource ? isSelected : state.checkedIds.has(file.id);
+          const cardClasses = [
+            'photo-card',
+            isChecked ? 'is-checked' : '',
+            isSource && isSelected && !isQueued ? 'is-already-selected' : '',
+            !isSource && !isSelected ? 'is-deselected-dest' : ''
+          ].filter(Boolean).join(' ');
+
           return `
-            <article class="photo-card ${isChecked ? 'is-checked' : ''} ${showSelectedBadge ? 'is-already-selected' : ''}"
-              data-id="${escapeHtml(file.id)}" data-idx="${idx}">
+            <article class="${cardClasses}" data-id="${escapeHtml(file.id)}" data-idx="${idx}">
               <div class="photo-card__media" role="button" tabindex="0" aria-label="View ${escapeHtml(file.name)}">
                 <div class="photo-card__skeleton"></div>
                 <img class="photo-card__img" alt="${escapeHtml(file.name)}" loading="lazy" decoding="async">
                 ${isVideo ? `<span class="media-badge media-badge--video">&#9654; ${file.durationMillis ? escapeHtml(formatDuration(file.durationMillis)) : 'Video'}</span>` : ''}
-                ${showSelectedBadge ? `<span class="media-badge media-badge--selected">&#10003; Selected</span>` : ''}
+                ${isSource && isSelected
+                  ? (isQueued
+                      ? `<span class="media-badge media-badge--queued">Queued</span>`
+                      : `<span class="media-badge media-badge--selected">&#10003; Selected</span>`)
+                  : ''}
               </div>
               <button type="button" class="photo-card__check" aria-pressed="${isChecked ? 'true' : 'false'}"
-                aria-label="${isChecked ? 'Deselect' : 'Select'} ${escapeHtml(file.name)}"
-                title="${state.view === 'source' ? (file.isSelected ? 'Already in Selected folder' : 'Select for copy') : 'Select to remove'}">
+                aria-label="${isSource ? (isSelected ? 'Deselect' : 'Select') : (isChecked ? 'Unmark' : 'Mark to remove')} ${escapeHtml(file.name)}"
+                title="${isSource ? (isSelected ? 'Deselect photo' : 'Select photo') : 'Select to remove'}">
                 <span class="check-circle">
                   <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
                 </span>
@@ -477,13 +805,18 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
 
       card.querySelector('.photo-card__check')?.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (state.checkedIds.has(id)) {
-          state.checkedIds.delete(id);
+        if (state.view === 'source') {
+          const file = state.files.find((x) => x.id === id);
+          if (file) toggleFileSelection(file);
         } else {
-          state.checkedIds.add(id);
+          if (state.checkedIds.has(id)) {
+            state.checkedIds.delete(id);
+          } else {
+            state.checkedIds.add(id);
+          }
+          syncDestChecksDom();
+          updateSyncUI();
         }
-        syncSelectionDom();
-        renderTransferBar();
       });
 
       const openPreview = () => {
@@ -492,13 +825,9 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
           startIndex: idx,
           view: state.view,
           getToken: () => state.session && state.session.token,
-          onCopySingle: async (file) => {
-            await copyFileIds([file.id]);
-            file.isSelected = true;
-          },
-          onRemoveSingle: async (file) => {
-            return removeFileIds([file.id]);
-          }
+          getSyncSummary,
+          onToggleSelect: (file) => toggleFileSelection(file),
+          onFlushSync: () => flushSyncQueue()
         });
       };
 
@@ -612,7 +941,9 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
             <div class="toolbar__subrow">
               <span id="result-summary" class="result-summary"></span>
               ${!state.loadingFolder && state.files.length > 0 ? `
-                <button type="button" class="link-btn" id="btn-select-visible">Select visible</button>
+                <button type="button" class="link-btn" id="btn-select-visible">
+                  ${state.view === 'source' ? 'Select visible' : 'Select visible'}
+                </button>
               ` : ''}
             </div>
           </div>
@@ -629,12 +960,15 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
           </div>
         </main>
 
-        <div id="transfer-bar" class="transfer-bar" role="region" aria-label="Selection actions"></div>
+        <div id="transfer-bar" class="transfer-bar" role="region" aria-label="Sync status"></div>
       </div>
     `;
 
     // Bind header & controls
-    root.querySelector('#btn-back-admin')?.addEventListener('click', () => {
+    root.querySelector('#btn-back-admin')?.addEventListener('click', async () => {
+      if (getPendingCount() > 0 || syncState.flushing) {
+        await flushSyncQueue();
+      }
       const adminToken = state.session?.returnAdminToken;
       if (adminToken) {
         saveSession({ role: 'admin', token: adminToken });
@@ -651,7 +985,11 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
       render();
     });
 
-    root.querySelector('#btn-logout')?.addEventListener('click', () => {
+    root.querySelector('#btn-logout')?.addEventListener('click', async () => {
+      if (getPendingCount() > 0 || syncState.flushing) {
+        showToast('Finishing pending sync before exiting…', 'info', 2000);
+        await flushSyncQueue();
+      }
       closeLightbox();
       clearSession();
       onLogout();
@@ -705,16 +1043,18 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
 
     root.querySelector('#btn-select-visible')?.addEventListener('click', () => {
       const visible = getFilteredFiles().slice(0, state.visibleLimit);
-      const targets = state.view === 'source'
-        ? visible.filter((f) => !f.isSelected)
-        : visible;
-      if (!targets.length) {
-        showToast('All visible photos are already selected.', 'info');
-        return;
+      if (state.view === 'source') {
+        const unselected = visible.filter((f) => !f.isSelected);
+        if (!unselected.length) {
+          showToast('All visible photos are already selected.', 'info');
+          return;
+        }
+        unselected.forEach((f) => toggleFileSelection(f));
+      } else {
+        visible.forEach((f) => state.checkedIds.add(f.id));
+        syncDestChecksDom();
+        updateSyncUI();
       }
-      targets.forEach((f) => state.checkedIds.add(f.id));
-      syncSelectionDom();
-      renderTransferBar();
     });
 
     root.querySelector('#btn-retry-load')?.addEventListener('click', () => {
@@ -724,11 +1064,13 @@ export function renderGalleryView(root, { onLogout, onReturnAdmin }) {
     if (!state.loadingFolder && !state.folderError) {
       renderGridOnly();
     }
-    renderTransferBar();
+    updateSyncUI();
   }
 
   activeCleanup = () => {
     destroyed = true;
+    clearTimeout(syncState.idleTimer);
+    window.removeEventListener('beforeunload', onBeforeUnload);
     closeLightbox();
     thumbLoader.destroy();
     if (tileObserver) tileObserver.disconnect();

@@ -856,6 +856,21 @@ code {
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
+.photo-card.is-already-selected.is-checked {
+  border-color: var(--green-border);
+  box-shadow: none;
+}
+
+.photo-card.is-already-selected .check-circle {
+  background: var(--green);
+  border-color: var(--green);
+  color: #ffffff;
+}
+
+.photo-card.is-deselected-dest {
+  opacity: 0.45;
+}
+
 .photo-card__media {
   position: relative;
   aspect-ratio: 4 / 3;
@@ -957,6 +972,11 @@ code {
 
 .media-badge--selected {
   background: rgba(21, 128, 61, 0.9);
+  color: #ffffff;
+}
+
+.media-badge--queued {
+  background: rgba(180, 83, 9, 0.92);
   color: #ffffff;
 }
 
@@ -1230,23 +1250,120 @@ code {
   z-index: 2;
 }
 
+.lb-counter-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .lb-counter {
   font-size: 13.5px;
   color: #a1a1aa;
   font-variant-numeric: tabular-nums;
 }
 
+.lb-sync-status {
+  font-size: 12px;
+  color: #d4d4d8;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lb-sync-link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: #fbbf24;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+.lb-sync-link:hover {
+  text-decoration: underline;
+}
+
+.lb-sync-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.lb-sync-dot--queued { background: #f59e0b; }
+.lb-sync-dot--busy { background: #38bdf8; animation: pulse 1s ease-in-out infinite; }
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.lb-selected-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .lb-selected-pill {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 10px 16px;
+  gap: 6px;
+  padding: 8px 12px;
   border-radius: var(--radius-md);
   background: rgba(21, 128, 61, 0.28);
   border: 1px solid rgba(34, 197, 94, 0.55);
   color: #86efac;
   font-weight: 700;
-  font-size: 14px;
+  font-size: 13.5px;
+}
+
+.lb-selected-pill--queued {
+  background: rgba(180, 83, 9, 0.28);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fcd34d;
+}
+
+.btn--lb-deselect {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+.btn--lb-deselect:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.85);
+  border-color: rgba(239, 68, 68, 0.9);
+}
+
+.sync-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sync-bar__left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  min-width: 0;
+}
+
+.sync-bar__left--err {
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.sync-spinner {
+  width: 15px;
+  height: 15px;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  flex-shrink: 0;
+  animation: spin 0.75s linear infinite;
 }
 
 /* Admin Dashboard
